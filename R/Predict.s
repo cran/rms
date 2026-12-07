@@ -9,7 +9,7 @@ Predict <-
            adj.zero=FALSE, ref.zero=FALSE,
            kint=NULL, ycut=NULL, time=NULL,
            loglog=FALSE, digits=4, name, factors=NULL,
-           offset=NULL)
+           offset=NULL, quantile=0.5, tmax=NULL)
 {
   fit       <- object
   type      <- match.arg(type)
@@ -27,6 +27,7 @@ Predict <-
 
   cl <- class(fit)
   isblrm <- 'blrm' %in% cl
+  isborm <- 'borm' %in% cl
   isorm  <- 'orm'  %in% cl
   islrm  <- 'lrm'  %in% cl
 
@@ -39,33 +40,90 @@ Predict <-
     if(! length(kint)) kint <- 1
   }
 
+  # Claude Sonnet 5 2026-11-17          entire block
+  # Generalized to also recognize a yde-fitted borm() object, which
+  # has no pppo/cppo fields at all (borm()'s own non-PO mechanism is
+  # qyde/ytrans/tau) -- previously this unconditionally forced pppo to
+  # 0 for any non-blrm object, so a yde-fitted borm() silently lost
+  # its Y-dependent effect here. blrm's own cppo-presence requirement
+  # (only the constrained, cppo-based partial-PO case is supported by
+  # this function) stays blrm-specific, since borm() has no
+  # unconstrained-PO alternative to rule out -- qyde > 0 always means
+  # the ytrans-constrained case for borm().
   pppo <- fit$pppo
   if(! isblrm) pppo <- 0
-  partialpo <- pppo > 0L
+  qyde <- fit$qyde
+  # Claude Sonnet 5 2026-11-17          1 line
+  # Also recognize a yde-fitted orm() object (qyde > 0), not just borm().
+  if((! isborm && ! isorm) || ! length(qyde)) qyde <- 0
+  partialpo <- pppo > 0L || qyde > 0L
   if(isblrm) cppo <- fit$cppo
-  if(partialpo && ! length(cppo))
+  if(partialpo && isblrm && ! length(cppo))
     stop('only implemented for constrained partial PO models')
-  ylevels   <- if(isblrm) fit$ylevels else fit$yunique
-  if(islrm || isorm || isblrm) {
+  ylevels   <- if(isblrm || isborm) fit$ylevels else fit$yunique
+  if(islrm || isorm || isblrm || isborm) {
     if(kintgiven && ! length(ycut)) ycut <- ylevels[kint + 1]
     if(length(ycut) && ! kintgiven)
       kint <- if(all.is.numeric(ylevels)) which(ylevels == ycut) - 1
               else max((1 : length(ylevels))[ylevels <= ycut]) - 1
   }
 
+  # Claude Sonnet 5 2026-11-17          1 line
+  # A yde-fitted orm() object routes through predict() (-> predict.orm()
+  # -> ormPredictYde()), same as blrm()/borm(), not predictrms()
+  # directly -- predictrms() alone knows nothing about tau/Z.
+  isormyde  <- isorm  && qyde > 0L
+  # Claude Sonnet 5 2026-11-22
+  # Same reason isormyde needs its own branch below: bormPredictYde()'s
+  # own type='lp' stops on fun= (a per-draw-then-summarize concept it
+  # doesn't implement), so a yde-fitted borm() object needs the same
+  # no-fun-passthrough treatment isormyde already gets, not the
+  # isblrm/isborm branch's fun=fun forwarding.
+  isbormyde <- isborm && qyde > 0L
   Pred <- function(type='lp') {
     if(type == 'x') {
-      if(isblrm) predict(fit, settings, type='x', kint=kint, ycut=ycut,
+      if(isblrm || isborm || isormyde) predict(fit, settings, type='x', kint=kint, ycut=ycut,
                          zcppo=FALSE)
       else
         predictrms(fit, settings, type='x')
     }
     else {
-      if(isblrm) predict(fit, settings, type='lp',
-                       fun=fun, funint=funint,
+      # Claude Sonnet 5 2026-11-20          6 lines
+      # isormyde/isbormyde split out of the blrm/borm branch: fun=/
+      # funint=/posterior.summary= are a Bayesian-draws concept (apply
+      # fun per draw, then summarize) that predict.orm()/ormPredictYde()
+      # (an MLE fit, no draws) does not implement at all, and that
+      # bormPredictYde() doesn't implement for fun= specifically (though
+      # it does support posterior.summary=/cint= already) -- fun is
+      # instead applied later, below, exactly as for an ordinary
+      # (non-yde) orm/lrm fit.
+      # Claude Sonnet 5 2026-11-22          entire block
+      # fun=Mean(fit) (the real function), not fun=fun (the literal
+      # string 'mean'), when isMean: predict.blrm()'s own 'lp' code has
+      # no is.function() check before trying to call fun() in its
+      # per-draw loop (confirmed directly, on a PLAIN non-yde blrm()
+      # fit, unrelated to any yde/borm work: "could not find function
+      # 'fun'"). Mean.blrm()'s closure signature
+      # (lp, lptau=, intercepts=, codes=) is exactly what that loop
+      # calls it with, so this isn't a workaround -- it's the real
+      # function the string 'mean' is shorthand for, confirmed by
+      # reading how that branch finishes: it HPD-summarizes the
+      # already-fun-transformed per-draw values, so lower/upper come
+      # back on the mean (not log-odds) scale automatically. Passing
+      # NULL instead (an earlier, incomplete fix attempt) avoided the
+      # crash but left lower/upper on the untransformed log-odds scale
+      # while xb got transformed later via m(xb) -- confirmed directly
+      # to produce a nonsensical result (the point estimate landing
+      # outside its own "confidence interval").
+      if(isblrm || (isborm && ! isbormyde)) predict(fit, settings, type='lp',
+                       fun=if(isMean) Mean(fit) else fun, funint=funint,
                        kint=kint, ycut=ycut,
                        posterior.summary=posterior.summary, cint=conf.int)
-      else predictrms(fit, settings, kint=kint, 
+      else if(isormyde) predict(fit, settings, type='lp', kint=kint, ycut=ycut,
+                                 cint=conf.int)
+      else if(isbormyde) predict(fit, settings, type='lp', kint=kint, ycut=ycut,
+                                  posterior.summary=posterior.summary, cint=conf.int)
+      else predictrms(fit, settings, kint=kint,
                       ref.zero=ref.zero,
                       type='lp', conf.int=conf.int, conf.type=conf.type)
     }
@@ -240,11 +298,76 @@ Predict <-
     bootdone <- FALSE
   }
   isMean <- length(fun) && ! is.function(fun) && fun == 'mean'
-  if(isMean && ! bootdone & conf.int > 0 & ! bayes)
+  # Claude Sonnet 5 2026-11-20          9 lines
+  # For a yde-fitted orm() object, fun='mean' is handled below via a
+  # direct predict(type='mean', se.fit=) call, which gets a real
+  # delta-method CI with no need for bootstrap reps or posterior draws
+  # -- unlike the ordinary-fit mechanism these two guards exist for
+  # (Mean.lrm()'s own conf.int code needs X, which isn't available at
+  # the plain xb <- m(xb) call site below, hence bootcov/bayes being
+  # required there). isormyde is exempted from both; fun=Mean(object)
+  # (a function, not the string) is instead stopped on explicitly just
+  # below, since the string form is the one implemented for yde.
+  # Claude Opus 5.5 2026-12-04          entire block
+  # An ordinary (non-yde, non-Bayesian) lrm/orm fit now also gets
+  # fun='mean' via predict(type='mean', se.fit=, tmax=), i.e. a
+  # delta-method CI, so it is exempted from the first guard. bootcov
+  # replicates are still used for lrm when available; for orm the
+  # bootstrap path was never implemented, so tell the user how to get
+  # the delta-method interval instead.
+  isMeanOrd <- isMean && (islrm || isorm) && ! isormyde && ! bayes
+  if(isMean && ! bootdone & conf.int > 0 & ! bayes & ! isormyde & ! isMeanOrd)
     stop('specifying fun="mean" with conf.int > 0 does not make sense when not running bootcov (with coef.reps=TRUE)')
-  if(isMean && isorm && conf.int > 0)
-    stop("fun='mean' not implemented for orm models when confidence intervals are requested")
-  
+  if(isMeanOrd && isorm && bootdone && conf.int > 0)
+    stop("fun='mean' is not implemented together with bootcov(coef.reps=TRUE) for orm models; ",
+         "specify usebootcoef=FALSE to get delta-method confidence intervals")
+  if(isMeanOrd && ! bootdone && conf.int > 0 && conf.type != 'mean')
+    stop("fun='mean' only supports conf.type='mean' (delta-method confidence intervals)")
+  if(length(tmax) && ! isMeanOrd)
+    stop("tmax is only implemented for fun='mean' with an ordinary (non-yde, non-Bayesian) lrm or orm fit")
+  if(isMean && isormyde && bootdone && conf.int > 0)
+    stop("fun='mean' is not yet implemented together with bootcov(coef.reps=TRUE) for an orm object using yde/ytrans")
+  # Claude Sonnet 5 2026-11-22
+  # borm() has no bootcov(coef.reps=TRUE) concept and bayes is always
+  # TRUE for it, so the first two guards above never fire for a borm
+  # fit regardless of isbormyde -- no analogous guard needed there;
+  # predict(type='mean', cint=) already gets a real HPD interval with
+  # no bootstrap/draws requirement, same as isormyde's delta-method SE.
+  if((isormyde || isbormyde) && length(fun) && is.function(fun))
+    stop("for an orm()/borm() object using yde/ytrans, specify fun='mean' instead of ",
+         "fun=Mean(object) (or omit fun= and call predict(object, newdata, ",
+         "type='mean') directly)")
+
+  # Claude Sonnet 5 2026-11-25          entire block
+  # fun='quantile', paralleling fun='mean' immediately above, but
+  # scoped to isormyde only for now -- the real computation
+  # (ormYdeFittedMean()'s new type='quantile' branch) is a delta
+  # method built on infoMxop()/the information matrix, which has no
+  # borm() counterpart (a Bayesian fit has posterior draws instead);
+  # borm()'s own version would need a different, per-draw-then-HPD
+  # mechanism (not yet built -- see Quantile.borm()'s own TODO).
+  # Ordinary (non-yde) fits are not given this string shorthand either:
+  # Quantile(fit) already has a working conf.int there via the existing
+  # (non-yde) band-inversion mechanism, reachable today by passing an
+  # actual function built from it as fun= (confirmed working directly,
+  # unlike yde, where that path is structurally unavailable -- see
+  # ormYdeQuantile()'s own doc comment).
+  isQuantile <- length(fun) && ! is.function(fun) && fun == 'quantile'
+  # Claude Sonnet 5 2026-11-26
+  # isbormyde now has a real implementation too (bormPredictYde()'s own
+  # type='quantile', a per-posterior-draw analog of ormYdeFittedMean()'s
+  # delta method -- see borm.r), so the earlier stop() for isbormyde is
+  # gone; only truly unsupported fit types (ordinary orm/lrm, blrm/borm
+  # without yde) still stop here, matching isMean's own scope just above.
+  if(isQuantile && ! isormyde && ! isbormyde)
+    stop("fun='quantile' is currently only implemented for a yde-fitted ",
+         "orm() or borm() object; for other fit types build fun from ",
+         "Quantile(object) directly, e.g. ",
+         "function(lp, ...) Quantile(object)(quantile, lp, ...)")
+  if(isQuantile && bootdone && conf.int > 0)
+    stop("fun='quantile' is not yet implemented together with ",
+         "bootcov(coef.reps=TRUE) for an orm object using yde/ytrans")
+
   if(! length(time)) {
     xx <- Pred()
     if(length(attr(xx, "strata")) && any(is.na(attr(xx, "strata"))))
@@ -254,16 +377,106 @@ Predict <-
       stop("model has no covariables and survival not plotted")
     xb <- if(is.list(xx)) xx$linear.predictors else xx
     if(isMean) {
-      m <- Mean(fit)
-      xb <- m(xb)
+      if(isormyde) {
+        # Claude Sonnet 5 2026-11-20          entire block
+        # Predict() already has settings (the actual covariate grid)
+        # in scope, so it calls predict(type='mean') directly rather
+        # than going through Mean()/ormYdeMean() -- no need to pass
+        # settings out to a closure and have the closure call predict()
+        # again. xx$lower/xx$upper are overwritten here (mean scale)
+        # so the generic "lower <- as.vector(xx$lower)" step further
+        # below picks these up unchanged; they otherwise still held
+        # ormPredictYde()'s own type='lp' (log-odds-scale) CI from
+        # Pred(), which would be the wrong scale for fun='mean'.
+        r <- predict(fit, settings, type='mean', se.fit = conf.int > 0)
+        if(conf.int > 0) {
+          xb <- r$mean
+          zcrit <- qnorm((1 + conf.int) / 2)
+          xx$lower <- xb - zcrit * r$se.fit
+          xx$upper <- xb + zcrit * r$se.fit
+        } else xb <- r
+      } else if(isbormyde) {
+        # Claude Sonnet 5 2026-11-22
+        # Same reasoning as isormyde just above, but bormPredictYde()'s
+        # own type='mean' already returns an HPD interval directly
+        # (list(mean=, lower=, upper=), via posterior draws) when
+        # cint>0, rather than a delta-method se.fit Predict() would
+        # then need to turn into bounds itself -- so lower/upper are
+        # used as returned, no qnorm step needed here.
+        r <- predict(fit, settings, type='mean',
+                     posterior.summary=posterior.summary, cint=conf.int)
+        if(conf.int > 0) {
+          xb <- r$mean
+          xx$lower <- r$lower
+          xx$upper <- r$upper
+        } else xb <- r
+      } else if(isblrm || isborm) {
+        # Claude Sonnet 5 2026-11-22
+        # Nothing left to do: xb (and, via xx$lower/xx$upper, the CI)
+        # were already transformed by fun=Mean(fit) inside Pred()'s own
+        # call above (isormyde/isbormyde, which do need the separate
+        # handling above, were already routed there). Calling m(xb)
+        # again here would double-apply Mean() to an already-mean
+        # value.
+      } else if(isMeanOrd) {
+        # Claude Opus 5.5 2026-12-04          entire block
+        # Same approach as isormyde above: predict() builds X from
+        # settings itself, so the delta-method CI needs no bootstrap
+        # reps. With bootcov reps (lrm only) the point estimate comes
+        # from here and the limits from the replicate loop below,
+        # which still needs the Mean() closure m.
+        se <- conf.int > 0 && ! bootdone
+        r  <- predict(fit, settings, type='mean', se.fit=se, tmax=tmax)
+        if(se) {
+          xb <- r$mean
+          zcrit <- qnorm((1 + conf.int) / 2)
+          xx$lower <- xb - zcrit * r$se.fit
+          xx$upper <- xb + zcrit * r$se.fit
+        } else xb <- r
+        if(bootdone) m <- Mean(fit)
+      } else {
+        m <- Mean(fit)
+        xb <- m(xb)
       }
+      }
+    # Claude Sonnet 5 2026-11-25/26          entire block
+    # fun='quantile', structured exactly like the isMean block just
+    # above (Predict() already has settings in scope, so it calls
+    # predict(type='quantile') directly rather than going through
+    # Quantile()/ormYdeQuantile()/bormYdeQuantile()). q=quantile
+    # (Predict()'s own new formal, since a bare fun='quantile' string
+    # cannot also carry which quantile is wanted the way fun=Mean(fit)
+    # needs no such extra argument). xx$lower/xx$upper are overwritten
+    # here (quantile scale) for the same reason isMean's own branch
+    # overwrites them -- they otherwise still hold Pred()'s own
+    # type='lp' (log-odds-scale) CI, the wrong scale for a quantile.
+    # isormyde's delta-method SE and isbormyde's HPD interval are both
+    # already on the quantile scale when predict() returns them (unlike
+    # isMean's isormyde branch, which needs an extra zcrit*se.fit step
+    # for the CI -- type='quantile' returns lower/upper directly from
+    # both ormYdeFittedMean() and bormPredictYde(), so no such step is
+    # needed here for either fit type).
+    if(isQuantile) {
+      if(isormyde) {
+        r <- predict(fit, settings, type='quantile', q=quantile, cint=conf.int)
+      } else if(isbormyde) {
+        r <- predict(fit, settings, type='quantile', q=quantile,
+                     posterior.summary=posterior.summary, cint=conf.int)
+      }
+      if(conf.int > 0) {
+        xb <- r$quantile
+        xx$lower <- r$lower
+        xx$upper <- r$upper
+      } else xb <- r
+    }
     if(bootdone && conf.int > 0) {
       X <- Pred(type='x')
       pred <- t(matxv(X, boot.Coef,
                       kint=kint,  bmat=TRUE))
       if(isMean) {
         for(k in 1L : nrow(pred))
-          pred[k,] <- m(pred[k,], intercepts=boot.Coef[k, 1L : nrp])
+          pred[k,] <- if(isMeanOrd) m(pred[k,], intercepts=boot.Coef[k, 1L : nrp], tmax=tmax)
+                      else m(pred[k,], intercepts=boot.Coef[k, 1L : nrp])
       }
       lim <- bootBCa(xb, pred, type=boot.type, n=nobs(fit), seed=fit$seed,
                      conf.int=conf.int)
@@ -284,7 +497,11 @@ Predict <-
     upper <- as.vector(xx$upper)
   }
   
-  if(! isblrm && length(fun) && is.function(fun)) {
+  # Claude Sonnet 5 2026-11-17          2 lines
+  # borm() also applies fun= itself (via predict.borm(), delegating to
+  # predict.blrm() for the non-yde case) -- exclude it here too, same
+  # reason blrm() already was, to avoid applying fun twice.
+  if(! isblrm && ! isborm && length(fun) && is.function(fun)) {
     ## If fun is for example the result of Mean.lrm or Quantile.orm
     ## and confidence limits are requested, must use entire design matrix
     ## to get variances.  Note that conf.int must also have been requested
